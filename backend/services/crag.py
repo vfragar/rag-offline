@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 from logger import logger
 from schemas import DocumentGrade, GeneratedAnswer, RewrittenQuery
 load_dotenv()
-from .retrieval_pipeline import retrieval_pipeline
+from services.retrieval_pipeline import retrieval_pipeline
 
 class GraphState(TypedDict):
     query: str
@@ -101,7 +101,7 @@ class CRAGService:
 
         # LLM to grade document relevance with structured output
         prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are an expert document relevance grader for a Retrieval-Augmented Generation (RAG) system. Your task is to assess whether retrieved documents contain information that can help answer a user's question.
+            ("system", """Responde siempre en castellano. You are an expert document relevance grader for a Retrieval-Augmented Generation (RAG) system. Your task is to assess whether retrieved documents contain information that can help answer a user's question.
 
 GRADING CRITERIA:
 - Be LENIENT in your assessment - even partial relevance is valuable
@@ -156,7 +156,7 @@ Can these documents be used to answer the question?""")
         context = documents
 
         prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are an expert assistant providing comprehensive answers based on retrieved documents. Your task is to synthesize information from the provided context to answer the user's question thoroughly and accurately.
+            ("system", """Responde siempre en castellano. You are an expert assistant providing comprehensive answers based on retrieved documents. Your task is to synthesize information from the provided context to answer the user's question thoroughly and accurately.
 
 INSTRUCTIONS:
 1. Use ONLY the information provided in the context below
@@ -206,7 +206,7 @@ Context:
         logs.append(f"Current query: '{current_query}'")
 
         prompt = ChatPromptTemplate.from_messages([
-            ("system", """You are an expert query rewriter for a Retrieval-Augmented Generation (RAG) system. Your task is to rewrite queries that failed to retrieve relevant documents.
+            ("system", """Responde siempre en castellano. You are an expert query rewriter for a Retrieval-Augmented Generation (RAG) system. Your task is to rewrite queries that failed to retrieve relevant documents.
 
 REWRITING STRATEGIES:
 1. Use synonyms and alternative terminology

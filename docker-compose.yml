@@ -10,35 +10,39 @@ services:
     volumes:
       - ./backend:/app  # for hot-reload
       - ./backend/local_models:/app/local_models
+    environment:
+      - RAG_REQUIRE_HEADER_TERM=1
+      # (ya que estamos, puedes fijar también estos otros si quieres)
+      - RAG_DF_THRESHOLD=0.45
+      - RAG_BM25_FALLBACK=1
+      - RAG_ALPHA=0.25
     env_file:
       - .env
     depends_on:
       - weaviate
 
   weaviate:
-    image: cr.weaviate.io/semitechnologies/weaviate:1.32.0
-    container_name: weaviate_db
-    command:
-      - --host
-      - 0.0.0.0
-      - --port
-      - '8080'
-      - --scheme
-      - http
-    ports:
-      - 8080:8080
-      - 50051:50051
-    volumes:
-      - weaviate_data:/var/lib/weaviate
-    restart: on-failure:0
+    image: semitechnologies/weaviate:1.24.8
     environment:
-      QUERY_DEFAULTS_LIMIT: 25
-      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: 'true'
-      PERSISTENCE_DATA_PATH: '/var/lib/weaviate'
-      ENABLE_API_BASED_MODULES: 'true'
-      CLUSTER_HOSTNAME: 'node1'
+      - QUERY_DEFAULTS_LIMIT=25
+      - AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true
+      - PERSISTENCE_DATA_PATH=/var/lib/weaviate
+      - ENABLE_MODULES=text2vec-transformers
+      - TRANSFORMERS_INFERENCE_API=http://text2vec-transformers:8080
+    ports:
+      - "8080:8080"
+    depends_on:
+      - text2vec-transformers
 
-
+  # Opción A (multilingüe “clásico”, buen compromiso calidad/tamaño)
+  text2vec-transformers:
+    image: cr.weaviate.io/semitechnologies/transformers-inference:sentence-transformers-paraphrase-multilingual-MiniLM-L12-v2
+    environment:
+      - ENABLE_CUDA=0
+    deploy:
+      resources:
+        limits:
+          memory: 6g
   ollama:
     image: ollama/ollama
     container_name: ollama
@@ -48,6 +52,15 @@ services:
       - ollama_data:/root/.ollama
     env_file:
       - .env
+    environment:
+      - OLLAMA_NUM_GPU_LAYERS=40
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     entrypoint: >
       /bin/bash -c "
       ollama serve &
@@ -76,10 +89,8 @@ services:
     depends_on:
       - fastapi
 
-
-
-
 volumes:
   weaviate_data:
   ollama_data:
   frontend_node_modules:
+

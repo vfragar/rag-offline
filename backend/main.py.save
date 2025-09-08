@@ -1,0 +1,305 @@
+# backend/main.py
+
+import io
+import os
+import time
+from typing import List, Optional, Dict, Any
+
+from fastapi import FastAPI, UploadFile, File, BackgroundTasks
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from contextlib import asynccontextmanager
+
+from dotenv import load_dotenv
+from PyPDF2 import PdfReader
+import requests
+
+# --- Tus services existentes (se mantienen) ---
+from tasks import ingest_document_sync
+from services.model import ModelService
+from services.crag import CRAGService
+from services.llms import preload_embedding_model
+
+# --- Utilidades y cliente Weaviate para /inspect y /clear ---
+from utils import get_weaviate_structure
+from weaviate import WeaviateClient
+from weaviate.connect import ConnectionParams
+
+# --- Logger existente ---
+from logger import logger
+
+# --- Nuevos módulos del pipeline robusto ---
+from config import RAGCfg
+from weaviate_utils import get_client, ensure_schema, CLASS_NAME
+from services.chunking import split_pages_to_sections, paragraph_chunks
+from services.keyphrases import extract_keyphrases
+from services.retrieval import retrieve
+from services.generation import generate
+from services.llms import HFEmbeddings
+
+load_dotenv()
+
+# ---------------------------------------------------------------------
+# Lifespan (startup/shutdown)
+# ---------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    Lifespan context manager for FastAPI application.
+    Handles startup and shutdown events.
+    """
+    logger.info("Starting RAG application initialization...")
+    logger.info("Initializing components: FastAPI server, Model services, CRAG workflow, Embedding model")
+
+    startup_start = time.time()
+
+    # Preload embedding model to avoid first-request latency
+    try:
+        logger.info("Preloading embedding model...")
+        preload_embedding_model()
+        logger.info("Embedding model preloaded successfully")
+    except Exception as e:
+        logger.error(f"Failed to preload embedding model: {e}")
+        logger.warning("Application will continue; first request may be slower")
+
+    startup_time = time.time() - startup_start
+    logger.info(f"RAG application startup completed in {startup_time:.2f} seconds")
+    logger.info("Server is ready to accept requests")
+    logger.info("Endpoints: POST /ingest, POST /query, GET /inspect, DELETE /clear")
+
+    yield  # Running
+
+    logger.info("RAG application shutting down...")
+
+app = FastAPI(lifespan=lifespan)
+
+# ---------------------------------------------------------------------
+# CORS
+# ---------------------------------------------------------------------
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],   # Ajusta en producción
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ---------------------------------------------------------------------
+# Servicios existentes (se instancian por compatibilidad)
+# ---------------------------------------------------------------------
+model_service = ModelService()
+crag_service = CRAGService()
+
+# ---------------------------------------------------------------------
+# Modelos de request/response
+# ---------------------------------------------------------------------
+class QueryRequest(BaseModel):
+    query: str
+
+class QueryIn(BaseModel):
+    query: str
+    doc_id: Optional[str] = None  # por si quieres filtrar por doc en el futuro
+
+class QueryOut(BaseModel):
+    answer: str
+    sources: List[Dict[str, Any]]
+
+class ClearIndexRequest(BaseModel):
+    index_name: Optional[str] = None  # If None, clears all indexes
+
+# ---------------------------------------------------------------------
+# LLM (Ollama)
+# ---------------------------------------------------------------------
+def ollama_llm(prompt: str) -> str:
+    model = os.getenv("OLLAMA_MODEL", "llama3.1:8b")
+    try:
+        r = requests.post(        "http://ollama:11434/api/generate",
+        json={"model": model, "prompt": prompt, "stream": False},
+        timeout=120
+        )
+        r.raise_for_status()
+        return r.json().get("response", "").strip()
+    except Exception as e:
+        logger.error(f"Ollama error: {e}")
+        return "NO-ANSWER"
+
+# ---------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------
+@app.post("/ingest")
+async def ingest(files: List[UploadFile] = File(...)):
+    client = get_client()
+    ensure_schema(client)
+    coll = client.collections.get(CLASS_NAME)
+    total = 0
+    try:
+        for f in files:
+            data = await f.read()
+            reader = PdfReader(io.BytesIO(data))
+            pages = [(p.extract_text() or "") for p in reader.pages]
+            sections = split_pages_to_sections(pages)
+            for sec in sections:
+                for text, meta in paragraph_chunks(sec):
+                    kps = extract_keyphrases(text, RAGCfg.YAKE_MAX_PHRASES, RAGCfg.YAKE_NGRAM)
+                    # Vector offline con el modelo multilingüe local
+                    vec = HFEmbeddings.embed_query(text)
+                    coll.data.insert({
+                        "text": text,
+                        "doc_id": f.filename.split("__")[0],
+                        "version": "unknown",
+                        "effective_date": "unknown",
+                        "page_start": meta["page_start"],
+                        "page_end": meta["page_end"],
+                        "headings_path": meta["headings_path"],
+                        "keyphrases": kps,
+                    }, vector=vec)
+                    total += 1
+        return {"chunks": total, "message": "Ingestion completed (robust indexing)"}
+    finally:
+        # ¡Clave!
+        client.close()
+
+@app.post("/query", response_model=QueryOut)
+def query(q: QueryIn):
+    client = get_client()
+    ensure_schema(client)
+    try:
+        hits = retrieve(client, q.query)
+        if not hits:
+            return QueryOut(answer="NO-ANSWER", sources=[])
+        ans = generate(ollama_llm, q.query, hits)
+        return QueryOut(answer=ans, sources=hits)
+    finally:
+        client.close()
+
+@app.get("/inspect")
+def inspect_weaviate():
+    try:
+        structure = get_weaviate_structure()
+        return {"collections": structure}
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"Failed to inspect Weaviate: {str(e)}"}
+        )
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+@app.delete("/clear")
+def clear_weaviate_index(request: ClearIndexRequest):
+    """
+    Limpieza de índices/colecciones en Weaviate.
+    Mantiene tu implementación original, usando el cliente oficial v4.
+    """
+    target = request.index_name if request.index_name else "ALL"
+    clear_start = time.time()
+
+    try:
+        weaviate_url = "http://weaviate:8080"
+        grpc_port = int(os.environ.get("WEAVIATE_GRPC_PORT", 50051))
+        client = WeaviateClient(
+            connection_params=ConnectionParams.from_url(weaviate_url, grpc_port=grpc_port)
+        )
+        client.connect()
+
+        cleared_collections = []
+        errors = []
+
+        if request.index_name:
+            try:
+                if client.collections.exists(request.index_name):
+                    collection = client.collections.get(request.index_name)
+                    count_result = collection.aggregate.over_all(total_count=True)
+                    doc_count = count_result.total_count if count_result else 0
+
+                    client.collections.delete(request.index_name)
+                    cleared_collections.append({
+                        "name": request.index_name,
+                        "documents_deleted": doc_count,
+                        "status": "success"
+                    })
+                    logger.info(f"Successfully cleared collection '{request.index_name}' with {doc_count} documents")
+                else:
+                    errors.append(f"Collection '{request.index_name}' does not exist")
+                    logger.warning(f"Attempted to clear non-existent collection: {request.index_name}")
+
+            except Exception as e:
+                error_msg = f"Failed to clear collection '{request.index_name}': {str(e)}"
+                errors.append(error_msg)
+                logger.error(error_msg)
+	else:
+    		try:
+        collections_config = client.collections.list_all()
+        # Soporta dict (algunas versiones) o lista de nombres
+        if isinstance(collections_config, dict):
+            collection_names = list(collections_config.keys())
+        else:
+            collection_names = list(collections_config)
+
+        logger.info(f"Found {len(collection_names)} collections to clear")
+
+        for collection_name in collection_names:
+            try:
+                collection = client.collections.get(collection_name)
+                count_result = collection.aggregate.over_all(total_count=True)
+                doc_count = count_result.total_count if count_result else 0
+
+                client.collections.delete(collection_name)
+                cleared_collections.append({
+                    "name": collection_name,
+                    "documents_deleted": doc_count,
+                    "status": "success"
+                })
+                logger.info(f"Successfully cleared collection '{collection_name}' with {doc_count} documents")
+
+            except Exception as e:
+                error_msg = f"Failed to clear collection '{collection_name}': {str(e)}"
+                errors.append(error_msg)
+                logger.error(error_msg)
+
+    except Exception as e:
+        error_msg = f"Failed to list collections: {str(e)}"
+        errors.append(error_msg)
+        logger.error(error_msg)
+
+        client.close()
+
+        total_documents_deleted = sum(col["documents_deleted"] for col in cleared_collections)
+        response_data = {
+            "operation": "clear_index",
+            "target": target,
+            "cleared_collections": cleared_collections,
+            "total_collections_cleared": len(cleared_collections),
+            "total_documents_deleted": total_documents_deleted,
+            "errors": errors,
+            "success": len(errors) == 0
+        }
+
+        clear_time = time.time() - clear_start
+
+        if errors:
+            logger.warning(f"Clear operation completed with {len(errors)} errors in {clear_time:.2f}s")
+            logger.warning(f"Partial success: {len(cleared_collections)} collections cleared, {total_documents_deleted} documents deleted")
+            return JSONResponse(status_code=207, content=response_data)
+        else:
+            logger.info(f"Clear operation completed successfully in {clear_time:.2f}s")
+            logger.info(f"Results: {len(cleared_collections)} collections cleared, {total_documents_deleted} documents deleted")
+            return JSONResponse(status_code=200, content=response_data)
+
+    except Exception as e:
+        clear_time = time.time() - clear_start
+        error_msg = f"Failed to connect to Weaviate or perform clear operation: {str(e)}"
+        logger.error(f"Clear operation failed after {clear_time:.2f}s: {error_msg}")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "operation": "clear_index",
+                "target": target,
+                "error": error_msg,
+                "success": False
+            }
+        )
+

@@ -1,0 +1,74 @@
+# backend/services/retrieval.py
+
+from config import RAGCfg
+from services.text_norm import normalize, tokens_info, query_phrases
+import regex as re
+from weaviate_utils import hybrid_search, CLASS_NAME
+from services.reranker import rerank
+from services.llms import HFEmbeddings
+
+SECTION_RE = re.compile(r"\b\d+(?:\.\d+){1,}\b")
+
+def _passes_gate(hit, q_tokens_inf, q_phrases):
+    heads = normalize(" ".join(hit.get("headings_path", [])))
+    keys  = normalize(" ".join(hit.get("keyphrases", [])))
+    # 1) match de frase (bi/tri-grama) en encabezados o keyphrases
+    for ph in q_phrases:
+        if len(ph) >= 4 and (ph in heads or ph in keys):
+            return True
+    # 2) si no hay frase, requiere al menos 1 token informativo en encabezados o keyphrases
+    hits = sum(1 for t in q_tokens_inf if (t in heads or t in keys))
+    return hits >= 1
+
+def retrieve(client, query: str):
+    # 1) híbrido (BM25+vector) usando vector offline si el servidor lo admite;
+    #    si no, fallback a near_vector
+    qv = HFEmbeddings.embed_query(query)
+    try:
+        resp = hybrid_search(client, query, alpha=RAGCfg.ALPHA, top_k=RAGCfg.HYBRID_TOPK)
+    except Exception:
+        coll = client.collections.get(CLASS_NAME)
+        resp = coll.query.near_vector(
+            near_vector=qv,
+            limit=RAGCfg.HYBRID_TOPK
+        )
+    cand = []
+    for o in resp.objects:
+        p = o.properties
+        cand.append({
+            "text": p.get("text",""),
+            "headings_path": p.get("headings_path", []),
+            "keyphrases": p.get("keyphrases", []),
+            "page_start": p.get("page_start"),
+            "page_end": p.get("page_end"),
+            "doc_id": p.get("doc_id"),
+            "score_sparse_dense": o.metadata.score
+        })
+    if not cand:
+        return []
+
+# --- Prefiltro genérico por código de sección (si el usuario lo da) ---
+    section_codes = SECTION_RE.findall(query or "")
+    if section_codes:
+    filtered = []
+    for h in cand:
+        heads = " ".join(h.get("headings_path", []))
+        if any(code in heads for code in section_codes):
+            filtered.append(h)
+    if filtered:
+        cand = filtered  # si hay match, nos quedamos con esa sección
+# ----------------------------------------------------------------------
+
+
+    # 2) rerank
+    reranked = rerank(query, cand)[:RAGCfg.RERANK_TOPN]
+
+    # 3) gating universal (match literal normalizado)
+    q_tokens = tokens(query)
+    gated = [h for h in reranked if _passes_gate(h, q_tokens)]
+
+    # 4) umbral de confianza
+    if not gated or max(h["score"] for h in gated) < RAGCfg.MIN_RELEVANCE:
+        return []
+    return gated
+

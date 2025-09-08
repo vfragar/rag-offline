@@ -1,5 +1,5 @@
 from langchain_core.prompts import ChatPromptTemplate
-from .llms import HFEmbeddings, llm
+from services.llms import HFEmbeddings, llm
 from utils import get_all_metadata_from_weaviate
 from logger import logger
 from schemas import QueryMetadata, MetadataInference

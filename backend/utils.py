@@ -115,7 +115,8 @@ def get_all_metadata_from_weaviate() -> dict:
         client.connect()
 
         # Get the DocumentIndex collection
-        collection = client.collections.get("DocumentIndex")
+        from weaviate_utils import CLASS_NAME
+        collection = client.collections.get(CLASS_NAME)
 
         # Query all documents to get metadata
         results = collection.query.fetch_objects(

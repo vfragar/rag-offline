@@ -1,279 +1,347 @@
+# backend/main.py
+
+import io
+import os
+import time
+from typing import List, Optional, Dict, Any
+
 from fastapi import FastAPI, UploadFile, File, BackgroundTasks
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import uuid
-import os
-import time
-from typing import List, Optional
 from contextlib import asynccontextmanager
-from tasks import ingest_document_sync
-from services.model import ModelService
-from services.crag import CRAGService
-from services.llms import preload_embedding_model
+
 from dotenv import load_dotenv
-from utils import get_weaviate_structure
-from weaviate import WeaviateClient
-from weaviate.connect import ConnectionParams
-from logger import logger
+from PyPDF2 import PdfReader
+
+# Project imports
+from config import RAGCfg
+from weaviate_utils import get_client, ensure_schema, CLASS_NAME
+from services import chunking
+from services.keyphrases import extract_keyphrases
+from services.retrieval import retrieve
+from services.generation import generate
+from services.llms import preload_embedding_model, llm as chat_llm
+from utils import extract_metadata_from_filename
+
+# -----------------------------------------------------------------------------
+# Basic logging
+# -----------------------------------------------------------------------------
+import logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+)
+logger = logging.getLogger("backend")
 
 load_dotenv()
 
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+def _llm_call(prompt: str) -> str:
+    """
+    Adapter to call LangChain's ChatOllama and return a plain string.
+    """
+    try:
+        response = chat_llm.invoke(prompt)
+        if hasattr(response, "content"):
+            return (response.content or "").strip()
+        return str(response).strip()
+    except Exception as e:
+        logger.error(f"Ollama error: {e}")
+        return "NO-ANSWER"
+
+def _pdf_pages_from_upload(file: UploadFile) -> List[str]:
+    """
+    Extract text for each page from an uploaded PDF.
+    """
+    raw = file.file.read()
+    reader = PdfReader(io.BytesIO(raw))
+    pages: List[str] = []
+    for p in reader.pages:
+        try:
+            pages.append(p.extract_text() or "")
+        except Exception:
+            pages.append("")
+    return pages
+
+def _insert_chunks(client, chunks: List[Dict[str, Any]]) -> int:
+    """
+    Insert prepared chunks into Weaviate.
+    """
+    coll = client.collections.get(CLASS_NAME)
+    inserted = 0
+    for ch in chunks:
+        try:
+            coll.data.insert(ch)
+            inserted += 1
+        except Exception as e:
+            logger.warning(f"Failed inserting chunk (doc_id={ch.get('doc_id')}): {e}")
+    return inserted
+
+# -----------------------------------------------------------------------------
+# FastAPI app with lifespan
+# -----------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-    Lifespan context manager for FastAPI application.
-    Handles startup and shutdown events.
+    Startup: connect Weaviate, ensure schema, preload embeddings.
     """
-    # Startup
-    logger.info("🚀 Starting RAG application initialization...")
-    logger.info("📋 Initializing components:")
-    logger.info("   - FastAPI server")
-    logger.info("   - Model services")
-    logger.info("   - CRAG workflow")
-    logger.info("   - Embedding model (multilingual)")
-
-    startup_start = time.time()
-
-    # Preload the embedding model to avoid delays on first request
+    logger.info("Starting RAG backend...")
+    t0 = time.time()
     try:
-        logger.info("🔄 Step 1/1: Preloading embedding model...")
-        preload_embedding_model()
-        logger.info("✅ Embedding model preloaded successfully")
+        # Connect & ensure schema
+        client = get_client()
+        ensure_schema(client)
+        client.close()
     except Exception as e:
-        logger.error(f"❌ Failed to preload embedding model: {e}")
-        logger.warning("⚠️ Application will continue, but first request will be slower")
-        # Don't fail startup, but log the error
+        logger.error(f"Weaviate init error (ignored at startup, will retry per-request): {e}")
 
-    startup_time = time.time() - startup_start
-    logger.info(f"🎉 RAG application startup completed in {startup_time:.2f} seconds!")
-    logger.info("🌐 Server is ready to accept requests")
-    logger.info("📚 Endpoints available:")
-    logger.info("   - POST /ingest - Upload documents")
-    logger.info("   - POST /query - Ask questions")
-    logger.info("   - GET /inspect - View database structure")
-    logger.info("   - DELETE /clear - Clear indexes")
+    # Preload embedding model (for reranker fallback or other modules)
+    try:
+        preload_embedding_model()
+    except Exception as e:
+        logger.warning(f"Embedding preload warning: {e}")
+    logger.info(f"Startup completed in {time.time() - t0:.2f}s")
+    yield
+    logger.info("Shutting down RAG backend...")
 
-    yield  # Application is running
+app = FastAPI(lifespan=lifespan, title="Offline RAG (ES)")
 
-    # Shutdown (if needed)
-    logger.info("🛑 RAG application shutting down...")
-    logger.info("👋 Goodbye!")
-
-app = FastAPI(lifespan=lifespan)
-
-# Add CORS middleware to allow frontend access
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # In production, replace with specific origins
-    allow_credentials=True,
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-model_service = ModelService()
-crag_service = CRAGService()
+# -----------------------------------------------------------------------------
+# Schemas
+# -----------------------------------------------------------------------------
+class IngestResponse(BaseModel):
+    files: List[Dict[str, Any]]
+    total_chunks: int
+    success: bool
 
 class QueryRequest(BaseModel):
     query: str
 
-class ClearIndexRequest(BaseModel):
-    index_name: Optional[str] = None  # If None, clears all indexes
+class QueryResponse(BaseModel):
+    answer: str
+    sources: List[Dict[str, Any]]
 
-@app.post("/ingest")
-async def ingest(files: List[UploadFile] = File(...), background_tasks: BackgroundTasks = BackgroundTasks()):
-    file_infos = []
-
-    for file in files:
-        file_id = str(uuid.uuid4())
-        file_path = f"/tmp/{file_id}_{file.filename}"
-        logger.info(f"Processing file: {file.filename} (size: {file.size if hasattr(file, 'size') else 'unknown'} bytes)")
-
-        with open(file_path, "wb") as f:
-            f.write(await file.read())
-
-        background_tasks.add_task(ingest_document_sync, file_path, file.filename)
-        file_infos.append({"filename": file.filename, "status": "processing"})
-
-    return JSONResponse(content={"message": "Processing started", "files": file_infos}, status_code=202)
-
-@app.post("/query")
-def query(query_request: QueryRequest):
-    query_text = query_request.query
-
-    query_start = time.time()
-    
-    logList = []
-    logList.append("Step 1: Inferring metadata from query")
-
-    # Intelligently infer metadata from query using available database metadata
-    logger.info("🔍 Inferring metadata from query...")
-    try:
-        metadata = model_service.infer_metadata_from_query(query_text)
-        logList.append(f"Metadata inferred is: {metadata}")
-    except Exception as e:
-        logger.info("Error inferring metadata, using fallback metadata values")
-        # Fallback to default values
-        metadata = {
-            "doc_id": "unknown",
-            "version": "unknown",
-            "effective_date": "unknown"
-        }
-        logList.append("Fallback metadata used: {metadata}")
-
-    logList.append("\n")
-    logList.append("Step 2: Running C-RAG workflow")
-
-    # Run C-RAG workflow with inferred metadata
-    logger.info("🤖 Running C-RAG workflow...")
-    crag_start = time.time()
-    result = crag_service.run(query_text, metadata)
-    crag_time = time.time() - crag_start
-
-    query_total_time = time.time() - query_start
-
-    logList.extend(result.get("logs", []))
-
-    logger.info(f"Query processed successfully in {query_total_time:.2f}s (C-RAG: {crag_time:.2f}s)")
-
-    return {
-        "answer": result["generation"],
-        "metadata_used": metadata,
-        "sources": result.get("documents", []),
-        "logs": logList
-    }
+# -----------------------------------------------------------------------------
+# Endpoints
+# -----------------------------------------------------------------------------
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 @app.get("/inspect")
-def inspect_weaviate():
+def inspect():
+    """
+    Returns collection info and a small sample.
+    """
     try:
-        structure = get_weaviate_structure()
-        return {"collections": structure}
-    
-    except Exception as e:
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"Failed to inspect Weaviate: {str(e)}"}
-        )
+        client = get_client()
+        ensure_schema(client)
+        coll = client.collections.get(CLASS_NAME)
 
-@app.delete("/clear")
-def clear_weaviate_index(request: ClearIndexRequest):
-    
-    target = request.index_name if request.index_name else "ALL"
+        # Count
+        total = 0
+        try:
+            agg = coll.aggregate.over_all(total_count=True)
+            total = getattr(agg, "total_count", 0) if agg else 0
+        except Exception as e:
+            logger.warning(f"Aggregate count failed: {e}")
 
-    clear_start = time.time()
-
-    try:
-        weaviate_url = "http://weaviate:8080"
-        grpc_port = int(os.environ.get("WEAVIATE_GRPC_PORT", 50051))
-
-        client = WeaviateClient(
-            connection_params=ConnectionParams.from_url(weaviate_url, grpc_port=grpc_port)
-        )
-        client.connect()
-
-        cleared_collections = []
-        errors = []
-
-        if request.index_name:
-            # Clear specific index/collection
-            try:
-                if client.collections.exists(request.index_name):
-                    # Get document count before deletion
-                    collection = client.collections.get(request.index_name)
-                    count_result = collection.aggregate.over_all(total_count=True)
-                    doc_count = count_result.total_count if count_result else 0
-
-                    # Delete the collection
-                    client.collections.delete(request.index_name)
-                    cleared_collections.append({
-                        "name": request.index_name,
-                        "documents_deleted": doc_count,
-                        "status": "success"
-                    })
-                    logger.info(f"Successfully cleared collection '{request.index_name}' with {doc_count} documents")
-                else:
-                    errors.append(f"Collection '{request.index_name}' does not exist")
-                    logger.warning(f"Attempted to clear non-existent collection: {request.index_name}")
-
-            except Exception as e:
-                error_msg = f"Failed to clear collection '{request.index_name}': {str(e)}"
-                errors.append(error_msg)
-                logger.error(error_msg)
-        else:
-            # Clear ALL collections
-            try:
-                collections_config = client.collections.list_all()
-                logger.info(f"Found {len(collections_config)} collections to clear")
-
-                for collection_name in collections_config.keys():
-                    try:
-                        # Get document count before deletion
-                        collection = client.collections.get(collection_name)
-                        count_result = collection.aggregate.over_all(total_count=True)
-                        doc_count = count_result.total_count if count_result else 0
-
-                        # Delete the collection
-                        client.collections.delete(collection_name)
-                        cleared_collections.append({
-                            "name": collection_name,
-                            "documents_deleted": doc_count,
-                            "status": "success"
-                        })
-                        logger.info(f"Successfully cleared collection '{collection_name}' with {doc_count} documents")
-
-                    except Exception as e:
-                        error_msg = f"Failed to clear collection '{collection_name}': {str(e)}"
-                        errors.append(error_msg)
-                        logger.error(error_msg)
-
-            except Exception as e:
-                error_msg = f"Failed to list collections: {str(e)}"
-                errors.append(error_msg)
-                logger.error(error_msg)
+        # Sample 3 objects
+        sample: List[Dict[str, Any]] = []
+        try:
+            result = coll.query.hybrid(query="*", alpha=0.0, limit=3)
+            if getattr(result, "objects", None):
+                for o in result.objects:
+                    p = o.properties or {}
+                    sample.append(
+                        {
+                            "text": p.get("text", "")[:240],
+                            "headings_path": p.get("headings_path", []),
+                            "page_start": p.get("page_start"),
+                            "page_end": p.get("page_end"),
+                            "doc_id": p.get("doc_id"),
+                        }
+                    )
+        except Exception as e:
+            logger.warning(f"Sample query failed: {e}")
 
         client.close()
-
-        # Prepare response
-        total_documents_deleted = sum(col["documents_deleted"] for col in cleared_collections)
-
-        response_data = {
-            "operation": "clear_index",
-            "target": request.index_name if request.index_name else "ALL",
-            "cleared_collections": cleared_collections,
-            "total_collections_cleared": len(cleared_collections),
-            "total_documents_deleted": total_documents_deleted,
-            "errors": errors,
-            "success": len(errors) == 0
-        }
-
-        clear_time = time.time() - clear_start
-
-        if errors:
-            logger.warning(f"⚠️ Clear operation completed with {len(errors)} errors in {clear_time:.2f}s")
-            logger.warning(f"📊 Partial success: {len(cleared_collections)} collections cleared, {total_documents_deleted} documents deleted")
-            return JSONResponse(
-                status_code=207,  # Multi-Status (partial success)
-                content=response_data
-            )
-        else:
-            logger.info(f"✅ Clear operation completed successfully in {clear_time:.2f}s")
-            logger.info(f"📊 Results: {len(cleared_collections)} collections cleared, {total_documents_deleted} documents deleted")
-            return JSONResponse(
-                status_code=200,
-                content=response_data
-            )
+        return {"collection": CLASS_NAME, "count": int(total), "sample": sample}
 
     except Exception as e:
-        clear_time = time.time() - clear_start
-        error_msg = f"Failed to connect to Weaviate or perform clear operation: {str(e)}"
-        logger.error(f"❌ Clear operation failed after {clear_time:.2f}s: {error_msg}")
-        return JSONResponse(
-            status_code=500,
-            content={
-                "operation": "clear_index",
-                "target": request.index_name if request.index_name else "ALL",
-                "error": error_msg,
-                "success": False
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+@app.post("/ingest", response_model=IngestResponse)
+def ingest(files: List[UploadFile] = File(...), background_tasks: BackgroundTasks = None):
+    """
+    Ingest one or more PDFs. Splits by section and paragraphs, creates keyphrases,
+    and inserts chunks into Weaviate.
+    """
+    if not files:
+        return JSONResponse(status_code=400, content={"error": "No files provided"})
+
+    try:
+        client = get_client()
+        ensure_schema(client)
+        coll = client.collections.get(CLASS_NAME)
+    except Exception as e:
+        logger.error(f"Weaviate connection error: {e}")
+        return JSONResponse(status_code=500, content={"error": f"Weaviate connection error: {e}"})
+
+    total_chunks = 0
+    files_info: List[Dict[str, Any]] = []
+
+    for f in files:
+        try:
+            meta = extract_metadata_from_filename(f.filename)
+        except Exception:
+            meta = {"doc_id": f.filename.split(".")[0], "version": "unknown", "effective_date": "unknown"}
+
+        try:
+            pages = _pdf_pages_from_upload(f)
+            sections = chunking.split_pages_to_sections(pages)
+
+            prepared: List[Dict[str, Any]] = []
+            for sec in sections:
+                for text, m in chunking.paragraph_chunks(sec):
+                    kps = extract_keyphrases(text, RAGCfg.YAKE_MAX_PHRASES, RAGCfg.YAKE_NGRAM)
+                    prepared.append(
+                        {
+                            "text": text,
+                            "doc_id": meta.get("doc_id"),
+                            "version": meta.get("version", "unknown"),
+                            "effective_date": meta.get("effective_date", "unknown"),
+                            "page_start": m.get("page_start"),
+                            "page_end": m.get("page_end"),
+                            "headings_path": m.get("headings_path", []),
+                            "keyphrases": kps,
+                        }
+                    )
+
+            inserted = _insert_chunks(client, prepared)
+            total_chunks += inserted
+            files_info.append(
+                {
+                    "file": f.filename,
+                    "pages": len(pages),
+                    "sections": len(sections),
+                    "chunks_inserted": inserted,
+                    "doc_id": meta.get("doc_id"),
+                    "version": meta.get("version"),
+                    "effective_date": meta.get("effective_date"),
+                }
+            )
+
+        except Exception as e:
+            logger.error(f"Ingest error for {f.filename}: {e}")
+            files_info.append({"file": f.filename, "error": str(e), "chunks_inserted": 0})
+
+    try:
+        client.close()
+    except Exception:
+        pass
+
+    return {
+        "files": files_info,
+        "total_chunks": total_chunks,
+        "success": True
+    }
+
+@app.post("/query", response_model=QueryResponse)
+def query(req: QueryRequest):
+    """
+    Hybrid retrieve → rerank → generate.
+    """
+    q = (req.query or "").strip()
+    if not q:
+        return JSONResponse(status_code=400, content={"error": "Empty query"})
+
+    try:
+        client = get_client()
+        ensure_schema(client)
+    except Exception as e:
+        logger.error(f"Weaviate connection error: {e}")
+        return JSONResponse(status_code=500, content={"error": f"Weaviate connection error: {e}"})
+
+    try:
+        hits = retrieve(client, q)
+    except Exception as e:
+        client.close()
+        logger.error(f"Retrieval error: {e}")
+        return JSONResponse(status_code=500, content={"error": f"Retrieval error: {e}"})
+
+    # Generate answer anchored on provided context
+    try:
+        answer = generate(_llm_call, q, hits)
+    except Exception as e:
+        logger.error(f"Generation error: {e}")
+        answer = "NO-ANSWER"
+
+    try:
+        client.close()
+    except Exception:
+        pass
+
+    # Prepare sources (shortened texts)
+    sources = []
+    for h in hits[:5]:
+        sources.append(
+            {
+                "text": (h.get("text", "") or "")[:1200],
+                "headings_path": h.get("headings_path", []),
+                "page_start": h.get("page_start"),
+                "page_end": h.get("page_end"),
+                "doc_id": h.get("doc_id"),
+                "score": h.get("score"),
+                "score_sparse_dense": h.get("score_sparse_dense"),
             }
         )
+
+    return {"answer": answer, "sources": sources}
+
+@app.post("/clear")
+def clear(target: Optional[str] = None):
+    """
+    Drop collections. If target is None or 'all', delete ALL collections.
+    """
+    deleted: List[str] = []
+    errors: List[str] = []
+    try:
+        client = get_client()
+        # Determine names robustly across client versions
+        names = client.collections.list_all()
+        if isinstance(names, dict):
+            coll_names = list(names.keys())
+        elif isinstance(names, list):
+            coll_names = list(names)
+        else:
+            try:
+                coll_names = [c.name for c in names]
+            except Exception:
+                coll_names = []
+
+        for name in coll_names:
+            if target and target != "all" and name != target:
+                continue
+            try:
+                client.collections.delete(name)
+                deleted.append(name)
+            except Exception as e:
+                errors.append(f"{name}: {e}")
+
+        client.close()
+        return {"deleted": deleted, "errors": errors}
+
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e), "deleted": deleted, "errors": errors})
 

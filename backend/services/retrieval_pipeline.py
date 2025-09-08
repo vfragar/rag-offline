@@ -11,8 +11,8 @@ from dotenv import load_dotenv
 from logger import logger
 load_dotenv()
 
-from .custom_retriever import CustomWeaviateRetriever
-from .llms import HFEmbeddings
+from services.custom_retriever import CustomWeaviateRetriever
+from services.llms import HFEmbeddings
 
 from langchain_weaviate.vectorstores import WeaviateVectorStore
 
